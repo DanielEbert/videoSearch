@@ -114,7 +114,7 @@ def load_embedder() -> Qwen3VLEmbedder:
     print(f"Loading embedder from {EMBEDDER_PATH} ...")
     return Qwen3VLEmbedder(
         model_name_or_path=EMBEDDER_PATH,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation=_attn_impl(),
     )
 
@@ -123,7 +123,7 @@ def load_reranker() -> Qwen3VLReranker:
     print(f"Loading reranker from {RERANKER_PATH} ...")
     return Qwen3VLReranker(
         model_name_or_path=RERANKER_PATH,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation=_attn_impl(),
     )
 

@@ -106,6 +106,17 @@ python main.py query "car stopped at a red traffic light in rain" -k 6 --topk-re
 # Rank 3: 241220_125301_002_FH.MP4 [75.0-95.0s, chunk 5]  (0.3594)
 ```
 
+### Benchmark
+
+Measure ingestion and query throughput with pyinstrument:
+
+```bash
+python benchmark.py --batch-size 4 --num-queries 20
+```
+
+Reports video-seconds ingested per minute, queries per minute, and saves
+per-stage HTML profiles to `benchmark_reports/`.
+
 ---
 
 ## Citation
