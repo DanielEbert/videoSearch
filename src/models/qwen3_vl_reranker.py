@@ -279,7 +279,10 @@ class Qwen3VLReranker():
                 ]
             elif isinstance(vid, str):
                 # Video as file path
-                video_content = vid if vid.startswith(('http://', 'https://')) else 'file://' + vid
+                if vid.startswith(('http://', 'https://')):
+                    video_content = vid
+                else:
+                    video_content = 'file://' + os.path.abspath(vid)
                 video_kwargs = {'fps': fps or self.fps, 'max_frames': max_frames or self.max_frames}
             else:
                 raise TypeError(f"Unrecognized video type: {type(vid)}")
