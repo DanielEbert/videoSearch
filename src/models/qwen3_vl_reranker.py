@@ -82,6 +82,7 @@ class Qwen3VLReranker():
         total_pixels: int = MAX_TOTAL_PIXELS,
         fps: float = FPS,
         max_frames: int = MAX_FRAMES,
+        max_batch_size: int = 8,
         default_instruction: str = "Given a search query, retrieve relevant candidates that answer the query.",
         **kwargs,
     ):
@@ -93,6 +94,7 @@ class Qwen3VLReranker():
         self.total_pixels = total_pixels
         self.fps = fps
         self.max_frames = max_frames
+        self.max_batch_size = max_batch_size
         self.default_instruction = default_instruction
 
         # Load the language model
@@ -407,12 +409,18 @@ class Qwen3VLReranker():
             for document in documents
         ]
 
-        # Compute scores for each pair
+        # Batch pairs into micro-batches to keep GPU memory bounded.
+        # Each sample pads to max_length (10240) so a batch of 8 = ~82K tokens;
+        # a 3090 handles this with flash_attention_2. Override via max_batch_size
+        # in the inputs dict or the constructor.
+        max_batch = inputs.get('max_batch_size', getattr(self, 'max_batch_size', 8))
+
         final_scores = []
-        for pair in pairs:
-            tokenized_inputs = self.tokenize([pair])
+        for s in range(0, len(pairs), max_batch):
+            batch_pairs = pairs[s : s + max_batch]
+            tokenized_inputs = self.tokenize(batch_pairs)
             tokenized_inputs = tokenized_inputs.to(self.model.device)
             scores = self.compute_scores(tokenized_inputs)
             final_scores.extend(scores)
-            
+
         return final_scores
