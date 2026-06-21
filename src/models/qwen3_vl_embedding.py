@@ -273,7 +273,7 @@ class Qwen3VLEmbedder():
         # Process each video
         for vid in videos:
             video_content = None
-            video_kwargs = {'total_pixels': self.total_pixels}
+            video_kwargs = {'total_pixels': self.total_pixels, 'sample_fps': fps or self.fps, 'raw_fps': fps or self.fps}
             
             if isinstance(vid, list):
                 # Video as frame sequence

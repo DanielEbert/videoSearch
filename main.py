@@ -260,7 +260,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     with torch.no_grad():
         for s in range(0, len(all_chunks), args.batch_size):
             batch = all_chunks[s:s + args.batch_size]
-            batch_inputs = [{"video": sorted(str(f) for f in Path(c["path"]).glob("*.jpg"))} for c in batch]
+            batch_inputs = [{"video": sorted(str(f) for f in Path(c["path"]).glob("*.jpg")), "fps": 1.0} for c in batch]
             print(f"  batch {s // args.batch_size + 1}/"
                   f"{(len(all_chunks) + args.batch_size - 1) // args.batch_size}")
             batch_emb = embedder.process(batch_inputs)
@@ -322,6 +322,7 @@ def cmd_query(args: argparse.Namespace) -> int:
             "instruction": instruction,
             "query": {"text": user_query},
             "documents": [{"video": sorted(str(f) for f in Path(p).glob("*.jpg"))} for p in rerank_paths],
+            "fps": 1.0,
         })
 
     final_results = sorted(zip(rerank_candidates, reranker_scores), key=lambda x: x[1], reverse=True)
