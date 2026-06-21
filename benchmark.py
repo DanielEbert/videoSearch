@@ -15,18 +15,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import psycopg2.extras
 import torch
 
 from pyinstrument import Profiler
-from qdrant_client.http.models import Distance, PointStruct, VectorParams
 
 from main import (
     CHUNK_DIR, CHUNK_HEIGHT, CHUNK_HOP_SECONDS, CHUNK_SECONDS,
-    CHUNK_VIDEOS_SUBDIR, CHUNK_WIDTH, COLLECTION_NAME,
+    CHUNK_VIDEOS_SUBDIR, CHUNK_WIDTH, TABLE_NAME,
     DEFAULT_QUERY_INSTRUCTION, EMBEDDING_DIM,
     EMBEDDER_PATH, RERANKER_PATH,
-    _attn_impl, _check_qdrant_up, chunk_video,
-    get_qdrant_client, list_video_files, load_embedder, load_reranker,
+    _attn_impl, chunk_video,
+    get_pg_connection, _check_pg_up, list_video_files, load_embedder, load_reranker,
 )
 
 class GPUMonitor:
@@ -127,7 +127,6 @@ def bench_ingest(
     video_paths: List[str],
     batch_size: int = 4,
     output_dir: str = "benchmark_reports",
-    prefer_grpc: bool = True,
 ):
     """Profile and time the full ingestion pipeline."""
     out = Path(output_dir)
@@ -140,14 +139,22 @@ def bench_ingest(
 
     embedder = load_embedder()
 
-    client = get_qdrant_client(prefer_grpc=prefer_grpc)
-    _check_qdrant_up(client)
-    bench_collection = f"{COLLECTION_NAME}_bench"
-    if client.collection_exists(bench_collection):
-        client.delete_collection(bench_collection)
-    client.create_collection(
-        collection_name=bench_collection,
-        vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE))
+    conn = get_pg_connection()
+    _check_pg_up(conn)
+    bench_table = f"{TABLE_NAME}_bench"
+    with conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS {bench_table}")
+        cur.execute(f"""
+            CREATE TABLE {bench_table} (
+                id SERIAL PRIMARY KEY,
+                embedding vector({EMBEDDING_DIM}),
+                path TEXT NOT NULL,
+                original TEXT NOT NULL,
+                start REAL NOT NULL,
+                "end" REAL NOT NULL,
+                chunk_idx INTEGER NOT NULL
+            )
+        """)
 
     gpu_mon = GPUMonitor(interval=0.1)
     gpu_mon.start()
@@ -198,20 +205,21 @@ def bench_ingest(
 
     with gpu_mon.region("ingest cat + build points + upsert"):
         chunk_embeddings = torch.cat(chunk_embeddings_parts, dim=0)
-        points = [
-            PointStruct(id=pid, vector=vec.tolist(), payload={
-                "path": meta["path"], "original": meta["original"],
-                "start": meta["start"], "end": meta["end"], "chunk_idx": meta["chunk_idx"],
-            })
-            for pid, (meta, vec) in enumerate(zip(all_chunks, chunk_embeddings))
-        ]
-        client.upsert(collection_name=bench_collection, points=points)
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur,
+                f'INSERT INTO {bench_table} (embedding, path, original, start, "end", chunk_idx) VALUES %s',
+                [(vec.tolist(), meta["path"], meta["original"], meta["start"], meta["end"], meta["chunk_idx"])
+                 for meta, vec in zip(all_chunks, chunk_embeddings)],
+                template="(%s::vector, %s, %s, %s, %s, %s)",
+            )
 
     profiler.stop()
     ingest_elapsed = time.perf_counter() - t0
     gpu_summary = gpu_mon.stop()
     _save_profile(profiler, str(out / "ingest_profile.html"))
-    client.delete_collection(bench_collection)
+    with conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS {bench_table}")
+    conn.close()
 
     print(f"\n[ingest breakdown] embed={t_embed_total:.2f}s "
           f"transfer={t_transfer_total:.2f}s "
@@ -231,7 +239,6 @@ def bench_query(
     topk_rerank: int = 5,
     instruction: str = DEFAULT_QUERY_INSTRUCTION,
     output_dir: str = "benchmark_reports",
-    prefer_grpc: bool = True,
 ):
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -261,15 +268,16 @@ def bench_query(
 
     embedder = load_embedder()
     reranker = load_reranker()
-    client = get_qdrant_client(prefer_grpc=prefer_grpc)
-    _check_qdrant_up(client)
-
-    if not client.collection_exists(COLLECTION_NAME):
-        print(f"[error] collection '{COLLECTION_NAME}' not found. Run `python main.py ingest` first.")
-        return 0, 0.0, ""
+    conn = get_pg_connection()
+    _check_pg_up(conn)
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", (TABLE_NAME,))
+        if cur.fetchone()[0] is None:
+            print(f"[error] table '{TABLE_NAME}' not found. Run `python main.py ingest` first.")
+            return 0, 0.0, ""
 
     print("\n--- Warmup (not timed) ---")
-    _run_one_query(queries[0], embedder, reranker, client, instruction, topk_recall, topk_rerank)
+    _run_one_query(queries[0], embedder, reranker, conn, instruction, topk_recall, topk_rerank)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     print("--- Warmup done ---")
@@ -282,7 +290,7 @@ def bench_query(
     t0 = time.perf_counter()
     profiler.start()
 
-    t_embed_total, t_qdrant_total, t_rerank_total = 0.0, 0.0, 0.0
+    t_embed_total, t_pg_total, t_rerank_total = 0.0, 0.0, 0.0
     for i, user_query in enumerate(queries):
         ta = time.perf_counter()
         query_input = [{"text": user_query, "instruction": instruction}]
@@ -292,10 +300,20 @@ def bench_query(
         t_embed_total += time.perf_counter() - ta
 
         tb = time.perf_counter()
-        resp = client.query_points(collection_name=COLLECTION_NAME, query=query_vec,
-                                   limit=topk_recall, with_payload=True)
-        candidates = [h.payload for h in resp.points][:topk_rerank]
-        t_qdrant_total += time.perf_counter() - tb
+        with conn.cursor() as cur:
+            cur.execute(
+                f'SELECT path, original, start, "end", chunk_idx '
+                f'FROM {TABLE_NAME} '
+                f'ORDER BY embedding <=> %s::vector '
+                f'LIMIT %s',
+                (query_vec, topk_recall),
+            )
+            rows = cur.fetchall()
+        candidates = [
+            {"path": r[0], "original": r[1], "start": r[2], "end": r[3], "chunk_idx": r[4]}
+            for r in rows
+        ][:topk_rerank]
+        t_pg_total += time.perf_counter() - tb
 
         if candidates:
             with gpu_mon.region(f"rerank query {i + 1}/{num_queries}"):
@@ -317,18 +335,28 @@ def bench_query(
     _save_profile(profiler, str(out / "query_profile.html"))
 
     print(f"\n[query breakdown] embed={t_embed_total:.2f}s "
-          f"qdrant={t_qdrant_total:.2f}s rerank={t_rerank_total:.2f}s "
-          f"overhead={query_elapsed - t_embed_total - t_qdrant_total - t_rerank_total:.2f}s")
+          f"pg={t_pg_total:.2f}s rerank={t_rerank_total:.2f}s "
+          f"overhead={query_elapsed - t_embed_total - t_pg_total - t_rerank_total:.2f}s")
     print(gpu_summary)
     return len(queries), query_elapsed, str(out / "query_profile.html")
 
 
-def _run_one_query(user_query, embedder, reranker, client, instruction, topk_recall, topk_rerank):
+def _run_one_query(user_query, embedder, reranker, conn, instruction, topk_recall, topk_rerank):
     query_embedding = embedder.process([{"text": user_query, "instruction": instruction}])
     query_vec = query_embedding.float().cpu().tolist()[0]
-    resp = client.query_points(collection_name=COLLECTION_NAME, query=query_vec,
-                               limit=topk_recall, with_payload=True)
-    candidates = [h.payload for h in resp.points][:topk_rerank]
+    with conn.cursor() as cur:
+        cur.execute(
+            f'SELECT path, original, start, "end", chunk_idx '
+            f'FROM {TABLE_NAME} '
+            f'ORDER BY embedding <=> %s::vector '
+            f'LIMIT %s',
+            (query_vec, topk_recall),
+        )
+        rows = cur.fetchall()
+    candidates = [
+        {"path": r[0], "original": r[1], "start": r[2], "end": r[3], "chunk_idx": r[4]}
+        for r in rows
+    ][:topk_rerank]
     if candidates:
         reranker.process({
             "instruction": instruction, "query": {"text": user_query},
@@ -351,7 +379,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--topk-recall", type=int, default=8)
     p.add_argument("--topk-rerank", type=int, default=5)
     p.add_argument("--output-dir", default="benchmark_reports")
-    p.add_argument("--no-grpc", action="store_true", help="Use Qdrant REST API instead of gRPC.")
     p.add_argument("--models-dir", default=None,
                    help="Override EMBEDDER_PATH and RERANKER_PATH to <models-dir>/Qwen3-VL-{Embedding,Reranker}-2B.")
     return p
@@ -365,7 +392,6 @@ def main(argv: List[str] = None) -> int:
         base = Path(args.models_dir)
         EMBEDDER_PATH = str(base / "Qwen3-VL-Embedding-2B")
         RERANKER_PATH = str(base / "Qwen3-VL-Reranker-2B")
-    prefer_grpc = not args.no_grpc
 
     if args.stage in ("ingest", "both"):
         sources = args.videos if args.videos else ["dataset"]
@@ -380,7 +406,7 @@ def main(argv: List[str] = None) -> int:
         print("=" * 60)
 
         total_sec, elapsed_s, path = bench_ingest(video_paths, args.batch_size,
-                                                   args.output_dir, prefer_grpc)
+                                                    args.output_dir)
         if total_sec > 0 and elapsed_s > 0:
             sec_per_min = total_sec / (elapsed_s / 60)
             print(f"\n--- INGESTION RESULTS ---")
@@ -395,8 +421,7 @@ def main(argv: List[str] = None) -> int:
         print("=" * 60)
         n_queries, elapsed_s, path = bench_query(
             num_queries=args.num_queries, topk_recall=args.topk_recall,
-            topk_rerank=args.topk_rerank, output_dir=args.output_dir,
-            prefer_grpc=prefer_grpc)
+            topk_rerank=args.topk_rerank, output_dir=args.output_dir)
         if n_queries > 0 and elapsed_s > 0:
             qpm = n_queries / (elapsed_s / 60)
             print(f"\n--- QUERY RESULTS ---")

@@ -7,8 +7,8 @@
 [![ModelScope - Reranker](https://img.shields.io/badge/ModelScope-Reranker-blue)](https://modelscope.cn/organization/qwen/qwen3-vl-reranker)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-Two-stage video search: embed videos with Qwen3-VL-Embedding into a Qdrant
-vector DB, then retrieve the top-k matches and re-rank them with
+Two-stage video search: embed videos with Qwen3-VL-Embedding into a PostgreSQL
++ pgvector database, then retrieve the top-k matches and re-rank them with
 Qwen3-VL-Reranker for high-precision results.
 
 ---
@@ -29,10 +29,10 @@ huggingface-cli download Qwen/Qwen3-VL-Embedding-2B --local-dir ./models/Qwen3-V
 huggingface-cli download Qwen/Qwen3-VL-Reranker-2B  --local-dir ./models/Qwen3-VL-Reranker-2B
 ```
 
-Start Qdrant (required for the demo):
+Start PostgreSQL (required for the demo):
 
 ```bash
-docker compose up -d qdrant
+docker compose up -d postgres
 ```
 
 ---
@@ -43,7 +43,7 @@ docker compose up -d qdrant
 
 Point `--video` at a file or directory. Videos are automatically sliced into
 overlapping 20 s chunks (hop = 15 s) and downsampled so each chunk fits the
-model's token budget. Each chunk becomes its own searchable point in Qdrant.
+model's token budget. Each chunk becomes its own searchable row in PostgreSQL.
 
 ```bash
 # Ingest all videos in a directory (e.g. the UK-Road-DashCam clips used below)
@@ -57,9 +57,8 @@ Flags worth knowing:
 
 | flag | default | effect |
 |------|---------|--------|
-| `--rechunk` | off | re-encode chunks from scratch (also drops the Qdrant collection) |
+| `--rechunk` | off | re-encode chunks from scratch (also drops the table) |
 | `--batch-size N` | 4 | chunks per forward pass — lower if you OOM (eager attn is O(L²)) |
-| `--no-grpc` | off | use Qdrant REST instead of gRPC |
 
 ### Search (query)
 
@@ -81,10 +80,10 @@ With 4 dashcam clips from
 (MIT, ~4.4 GB total) placed under `dataset/dashcam/`:
 
 ```bash
-# 1. Start Qdrant
-docker compose up -d qdrant
+# 1. Start PostgreSQL
+docker compose up -d postgres
 
-# 2. Ingest: 4 clips → 48 chunks (12 per clip), embedded in batches, upserted to Qdrant
+# 2. Ingest: 4 clips → 48 chunks (12 per clip), embedded in batches, inserted into PostgreSQL
 python main.py ingest --video dataset/dashcam --rechunk
 # Found 4 source video(s) to ingest:
 #   - dataset/dashcam/241220_125301_002_FH.MP4
@@ -92,7 +91,7 @@ python main.py ingest --video dataset/dashcam --rechunk
 #   - dataset/dashcam/241220_125901_004_FH.MP4
 #   - dataset/dashcam/241220_130201_005_FH.MP4
 # Total chunks to embed: 48 (window=20.0s, hop=15.0s, scale=512x288@5fps)
-# Upserted 48 chunk point(s) into 'videos'.
+# Inserted 48 chunk row(s) into 'videos'.
 
 # 3. Search
 python main.py query "driving through a UK roundabout" -k 8 --topk-rerank 5

@@ -1,16 +1,16 @@
 services:
-  qdrant:
-    image: qdrant/qdrant:v1.12.4
-    container_name: video-search-qdrant
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: video-search-pg
     restart: unless-stopped
     ports:
-      - "6333:6333"   # REST / HTTP API (used by qdrant-client REST mode)
-      - "6334:6334"   # gRPC API (used by qdrant-client gRPC mode)
-    volumes:
-      - qdrant_data:/qdrant/storage
+      - "5432:5432"
     environment:
-      QDRANT__SERVICE__HTTP_PORT: 6333
-      QDRANT__SERVICE__GRPC_PORT: 6334
+      POSTGRES_USER: videodb
+      POSTGRES_PASSWORD: videodb
+      POSTGRES_DB: videosearch
+    volumes:
+      - pg_data:/var/lib/postgresql/data
 
 volumes:
-  qdrant_data:
+  pg_data:

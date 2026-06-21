@@ -5,7 +5,7 @@
 Each video chunk (20s window) can carry a list of free-text metadata strings that describe
 contextual attributes of that segment — e.g. `"weather: rainy"`, `"driver intention: turning
 left"`, `"road condition: wet"`.  The metadata is fused into both the embedding (initial
-Qdrant recall) and the reranker (final scoring) so that text queries can match on
+embedding recall) and the reranker (final scoring) so that text queries can match on
 *described* properties even when the visual signal is ambiguous.
 
 ## Current Architecture (reference)
@@ -14,13 +14,13 @@ Qdrant recall) and the reranker (final scoring) so that text queries can match o
 Ingest pipeline
   video.mp4
     → chunk_video() → chunk_N/frames/*.jpg
-    → embedder({"video": frames, "fps": 1.0}) → [N, 2048]
-    → Qdrant upsert(payload={path, original, start, end, chunk_idx})
+     → embedder({"video": frames, "fps": 1.0}) → [N, 2048]
+     → PostgreSQL INSERT (path, original, start, end, chunk_idx, embedding)
 
 Query pipeline
   user text
-    → embedder({"text": query}) → query_vec
-    → Qdrant.search(query_vec, topk=K) → candidate payloads
+     → embedder({"text": query}) → query_vec
+     → vector search (query_vec, topk=K) → candidate rows
     → reranker({"query": query, "documents": [{"video": frames}]}) → scores[K]
 ```
 
@@ -94,7 +94,7 @@ batch_inputs = [
 ]
 ```
 
-**Qdrant payload** (line ~271) — store the metadata so the query stage can retrieve it:
+**Table row** (line ~271) — store the metadata so the query stage can retrieve it:
 
 ```python
 payload={
@@ -136,12 +136,12 @@ centralized metadata file is preferred.
 Ingest
   video.mp4 + video.mp4.metadata.json
     → chunk_video() → chunk_N/frames/*.jpg + metadata_N = ["weather: rainy", ...]
-    → embedder({"video": frames, "text": metadata_N, "fps": 1.0}) → multimodal vector
-    → Qdrant upsert(payload={..., text_metadata: ["weather: rainy", ...]})
+     → embedder({"video": frames, "text": metadata_N, "fps": 1.0}) → multimodal vector
+     → PostgreSQL INSERT (path, original, start, end, chunk_idx, text_metadata, embedding)
 
 Query
   user text → embedder({"text": query}) → query_vec
-    → Qdrant ANN search → top-K (fused visual+text recall)
+     → vector ANN search → top-K (fused visual+text recall)
     → reranker({
           query: {text: query},
           documents: [{video: frames, text: ["weather: rainy", ...]}, ...]
